@@ -1,0 +1,20 @@
+services:
+  crawler:
+    image: ghcr.io/tobias-zieger/onleihe-search:latest
+    volumes:
+      - ./libraries.txt:/config/libraries.txt:ro
+      - data:/data
+      - web:/web
+    restart: unless-stopped
+
+  web:
+    image: nginx:alpine
+    volumes:
+      - web:/usr/share/nginx/html:ro
+    ports:
+      - "8080:80"
+    restart: unless-stopped
+
+volumes:
+  data:
+  web:

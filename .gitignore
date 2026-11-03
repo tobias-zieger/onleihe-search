@@ -1,0 +1,7 @@
+*.egg-info/
+__pycache__/
+.venv/
+onleihe.db
+database.js
+index.html
+venn.jpg

@@ -1,0 +1,7 @@
+# One Onleihe URL per line (any page from that installation works).
+# The crawler reads this file on every run and adds new entries automatically.
+# Lines starting with # are ignored.
+
+# https://www.onleihe.de/thuebibnet
+# https://saarland.onleihe.de/
+
