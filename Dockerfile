@@ -9,9 +9,10 @@ RUN apt-get update \
 RUN pip install --no-cache-dir uv
 
 COPY pyproject.toml uv.lock ./
-RUN uv sync --no-dev --frozen
+RUN uv sync --no-dev --frozen --no-install-project
 
 COPY onleihe.py crawl.sh entrypoint.sh ./
+RUN uv sync --no-dev --frozen
 RUN chmod +x crawl.sh entrypoint.sh
 
 # Daily at 03:00 UTC — edit the time here if needed
