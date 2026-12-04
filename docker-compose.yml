@@ -2,19 +2,20 @@ services:
   crawler:
     image: ghcr.io/tobias-zieger/onleihe-search:latest
     volumes:
+      - ./libraries-all.txt:/config/libraries-all.txt:ro
       - ./libraries.txt:/config/libraries.txt:ro
       - data:/data
-      - web:/web
     restart: unless-stopped
 
-  web:
-    image: nginx:alpine
+  serve:
+    image: ghcr.io/tobias-zieger/onleihe-search:latest
+    entrypoint: []
+    command: ["sh", "-c", "cd /data && onleihe serve --host 0.0.0.0 --port 8080"]
     volumes:
-      - web:/usr/share/nginx/html:ro
+      - data:/data
     ports:
-      - "8080:80"
+      - "8080:8080"
     restart: unless-stopped
 
 volumes:
   data:
-  web:

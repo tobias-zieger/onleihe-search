@@ -6,34 +6,52 @@ Downloads and compares catalogs from multiple [Onleihe](https://www.onleihe.de) 
 
 - Crawls the full catalog of one or more Onleihe libraries
 - Stores everything locally in a SQLite database
-- Lets you search across all libraries at once
+- Lets you search across all libraries at once — or only the ones where you have an account
 - Shows statistics: catalog sizes, media type breakdown, overlap between libraries
-- Exports a self-contained static web page (no server required)
+- Serves a local web UI with live account management, or exports a static page for sharing
 
 ## Local setup
 
 Requires [uv](https://docs.astral.sh/uv/). No manual install step needed — `uv run` in the shebang handles the environment automatically.
 
-### Add a library
+### Add or remove a library
 
 Any URL from that installation works:
 
 ```bash
-./onleihe.py add https://www.onleihe.de/sachsen
-./onleihe.py add https://sachsen.onleihe.de
+./onleihe.py add-installation https://www.onleihe.de/slug
+./onleihe.py add-installation https://slug.onleihe.de
+./onleihe.py remove-installation https://slug.onleihe.de   # also deletes all its media
+```
+
+### List installations
+
+```bash
+./onleihe.py list-installations   # shows ID, ★ if you have an account there, name, last crawled
 ```
 
 ### Crawl
 
 ```bash
-./onleihe.py crawl --all          # all registered libraries
-./onleihe.py crawl                # list registered libraries with IDs
-./onleihe.py crawl 2              # crawl library with ID 2
+./onleihe.py crawl --all          # all registered libraries (one after another)
+./onleihe.py crawl --next         # one library: the one with the oldest crawl date
 ```
 
-The crawler paces itself with random delays between pages to avoid overloading the servers. A full crawl of a large library takes several minutes.
+`--next` uses a priority order: libraries marked as *my account* that have never been crawled come first, then everything else ordered by crawl date (oldest/never first). This makes it suitable for round-robin scheduling.
 
-### Search
+The crawler paces itself with random delays between pages to avoid overloading the servers.
+
+### Mark your libraries
+
+```bash
+./onleihe.py mark-installation https://berlin.onleihe.de   # by URL
+./onleihe.py mark-installation 3                           # or by ID
+./onleihe.py unmark-installation https://berlin.onleihe.de
+```
+
+The flag is used to prioritize crawling and to filter search results. You can mark multiple installations because you can have multiple accounts.
+
+### Search (CLI)
 
 ```bash
 ./onleihe.py find "Kafka"
@@ -46,32 +64,50 @@ The crawler paces itself with random delays between pages to avoid overloading t
 ./onleihe.py statistics           # prints tables and saves a diagram as jpg
 ```
 
-### Export web page
+### Local web UI (recommended)
+
+```bash
+./onleihe.py serve                # http://127.0.0.1:8080
+./onleihe.py serve --port 9000    # custom port
+```
+
+The web UI has two tabs:
+
+- **Search** — full-text search across all libraries (title + author), filterable by media type; toggle *My libraries only* to restrict results to libraries where you have an account; libraries that you have an account with are shown in bold
+- **Statistics** — catalog sizes, media type breakdown, pairwise overlap matrix
+
+### Export static page
 
 ```bash
 ./onleihe.py export               # writes index.html + database.js to current directory
 ./onleihe.py export ./web         # write to a specific directory
 ```
 
-Open `index.html` in a browser. The page has two tabs:
+The exported page works without a server and is suitable for sharing. Account checkboxes are read-only in the static export — use `serve` or `mark-installation` / `unmark-installation` to manage them.
 
-- **Search** — full-text search across all libraries (title + author), filterable by media type
-- **Statistics** — catalog sizes, media type breakdown, pairwise overlap matrix
-
-Re-run `export` after each crawl. The script tag in `index.html` contains a timestamp query parameter (`database.js?t=…`) so browsers always fetch the updated data.
+Re-run `export` after each crawl. The `<script>` tag includes a timestamp query parameter (`database.js?t=…`) so browsers always fetch the updated data. For Docker, use `serve` instead — no export step needed.
 
 ## Docker (automated crawl + web server)
 
-The included `docker-compose.yml` is a ready-to-use example: a `crawler` service that runs the crawl daily and an `nginx` serving the result on port 8080. Adapt it to your setup — different port, reverse proxy instead of nginx, external volume paths, etc.
+The included `docker-compose.yml` runs a `crawler` service and a `serve` service on port 8080. Both share a data volume containing the SQLite database.
 
 ### 1. Configure libraries
 
-Edit `libraries.txt` — one URL per line:
+There are two optional config files, one URL per line, `#` for comments:
 
+**`libraries-all.txt`** — all installations to crawl (no account flag):
 ```
-https://www.onleihe.de/sachsen
-https://thueringen.onleihe.de
+# use libraries-all.txt from this repo as a starting point
+https://berlin.onleihe.de
+https://hamburg.onleihe.de
 ```
+
+**`libraries.txt`** — only the libraries where you have an account; these get registered *and* automatically marked:
+```
+https://berlin.onleihe.de
+```
+
+Both files are read on every crawl run, so adding a URL takes effect within the hour.
 
 ### 2. Start
 
@@ -79,13 +115,9 @@ https://thueringen.onleihe.de
 docker compose up -d
 ```
 
-The crawler runs immediately on startup, then daily at **03:00 UTC**. The web interface is available at [http://localhost:8080](http://localhost:8080).
+On startup the crawler immediately fetches the highest-priority library (account libraries not yet crawled come first). After that, a cron job runs **every hour** and crawls one library — always the one with the oldest crawl date. This spreads the load evenly across the day and avoids hitting any single Onleihe all at once.
 
-To change the schedule, edit the `RUN echo "0 3 * * * …"` line in `Dockerfile` (standard cron syntax) and rebuild:
-
-```bash
-docker compose build && docker compose up -d
-```
+A random delay (0–59 minutes) is added before each hourly crawl so that multiple independent instances of this tool do not synchronise. If a previous crawl is still running when cron fires, the new run exits immediately (via `flock`).
 
 ### Logs
 
@@ -95,16 +127,56 @@ docker compose logs -f crawler
 
 ### Add a library later
 
-Add the URL to `libraries.txt`. It will be registered automatically on the next crawl (the `add` command is idempotent).
+Add the URL to `libraries-all.txt` (or `libraries.txt` if it is one where you have an account). It will be registered automatically on the next crawl (`add-installation` is idempotent).
+
+### Mark your libraries (in Docker)
+
+The recommended way is to put your libraries in `libraries.txt` — they get marked automatically on every crawl. For manual overrides:
+
+```bash
+docker compose exec crawler onleihe mark-installation https://berlin.onleihe.de
+docker compose exec crawler onleihe unmark-installation https://berlin.onleihe.de
+```
+
+Account checkboxes are also editable live in the web UI (the `serve` service runs in interactive mode).
 
 ## Media types
 
-| Type       | Description   |
-|------------|---------------|
-| `ebook`    | E-book        |
-| `eaudio`   | Audiobook     |
-| `evideo`   | Video         |
-| `emagazin` | Magazine      |
-| `emusic`   | Music         |
-| `ecomic`   | Comic / Manga |
+| Type        | Description   |
+|-------------|---------------|
+| `eaudio`    | Audiobook     |
+| `ecomic`    | Comic / Manga |
+| `ebook`     | E-book        |
+| `elearning` | E-learning    |
+| `emagazin`  | Magazine      |
+| `emusic`    | Music         |
+| `epaper`    | Newspaper     |
+| `evideo`    | Video         |
+
+## Discovering Onleihe installations
+
+The Onleihe help page at https://hilfe.onleihe.de/faq-onleihe-3/c-3739 lists all installations that have migrated or are scheduled to migrate to v3, with direct links. Run this in the browser console on that page to extract all installation URLs:
+
+```javascript
+copy(
+  [...document.querySelectorAll('a[href]')]
+    .filter(a => (/^https?:\/\/[a-z0-9-]+\.onleihe\.de/.test(a.href)
+                  && !/hilfe\.|meine\.|api\.|www\./.test(a.href))
+              || /^https?:\/\/www\.onleihe\.de\/[a-z0-9-]+\//.test(a.href)
+              || /^https?:\/\/[a-z0-9-]+\.onleihe\.com/.test(a.href))
+    .map(a => a.textContent.trim() + '\t' + a.href)
+    .join('\n')
+)
+```
+
+This copies a tab-separated `Name\tURL` list to the clipboard. Paste it into `libraries-all.txt` (URLs only, one per line). Links in `www.onleihe.de/slug` format are automatically resolved to their v3 URL on first registration.
+
+Alternatively, the public Onleihe API lists all 2493 member libraries with their `onleiheId`. There are currently 135 distinct installations:
+
+```bash
+curl -s 'https://api.onleihe.de/user-application/v2/auth/libraries?searchValue=&page=1&size=10000' \
+  | jq -r '.content | unique_by(.onleiheId)[] | "\(.onleiheId)\t\(.name)\t\(.city)"'
+```
+
+This gives 135 lines of `onleiheId`, a representative library name, and city — useful for cross-referencing which installations are already in your database.
 

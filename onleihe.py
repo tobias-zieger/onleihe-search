@@ -59,7 +59,8 @@ def normalize_author(raw: str) -> str:
         authors.append(part)
     return ", ".join(authors)
 
-DB_PATH = Path("onleihe.db")
+DB_PATH          = Path("onleihe.db")
+STATS_CACHE_PATH = Path("onleihe_stats.json")
 
 _session = requests.Session()
 _session.headers.update({
@@ -91,10 +92,68 @@ def db_connect() -> sqlite3.Connection:
             author          TEXT,
             media_type      TEXT
         );
-        CREATE INDEX IF NOT EXISTS media_title  ON media(title);
-        CREATE INDEX IF NOT EXISTS media_author ON media(author);
+        CREATE INDEX IF NOT EXISTS media_title           ON media(title);
+        CREATE INDEX IF NOT EXISTS media_author          ON media(author);
+        CREATE INDEX IF NOT EXISTS media_installation_id ON media(installation_id);
     """)
+    try:
+        conn.execute("ALTER TABLE installations ADD COLUMN has_account INTEGER NOT NULL DEFAULT 0")
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass  # column already exists
     return conn
+
+
+def _register_from_file(conn: sqlite3.Connection, path: str, mark: bool) -> tuple[int, int, int]:
+    """Read a libraries file and add-installation (+ optionally mark) each URL.
+
+    Returns (registered, marked, skipped).
+    """
+    try:
+        lines = open(path, encoding="utf-8").readlines()
+    except FileNotFoundError:
+        return 0, 0, 0
+    registered = marked = skipped = 0
+    for raw in lines:
+        url = raw.strip()
+        if not url or url.startswith("#"):
+            continue
+        try:
+            base_url = normalize_url(url)
+        except ValueError as e:
+            click.echo(f"  warning: {e} — skipping", err=True)
+            skipped += 1
+            continue
+        try:
+            row = conn.execute(
+                "SELECT id, name FROM installations WHERE base_url = ?", (base_url,)
+            ).fetchone()
+            if row is None:
+                version, base_url = detect_version(base_url)
+                row = conn.execute(
+                    "SELECT id, name FROM installations WHERE base_url = ?", (base_url,)
+                ).fetchone()
+            if row is None:
+                name = scrape_name(base_url, version)
+                conn.execute(
+                    "INSERT INTO installations (name, base_url, version) VALUES (?, ?, ?)",
+                    (name, base_url, version),
+                )
+                conn.commit()
+                row = conn.execute(
+                    "SELECT id, name FROM installations WHERE base_url = ?", (base_url,)
+                ).fetchone()
+                click.echo(f"  registered: {row['name']}")
+                registered += 1
+            if mark:
+                conn.execute("UPDATE installations SET has_account = 1 WHERE id = ?", (row["id"],))
+                conn.commit()
+                marked += 1
+        except Exception as e:
+            msg = str(e) or type(e).__name__
+            click.echo(f"  warning: {url} — {msg} — skipping", err=True)
+            skipped += 1
+    return registered, marked, skipped
 
 
 def db_store_media(conn: sqlite3.Connection, installation_id: int, items: list[dict]) -> None:
@@ -215,15 +274,14 @@ def crawl_v2(base_url: str, max_pages: int | None) -> list[dict]:
     while True:
         if max_pages is not None and page >= max_pages:
             break
-        click.echo(f"  Fetching page {page} ...")
         html = v2_fetch_page(base_url, page)
         items = v2_parse_page(html)
         if not items:
             break
         all_items.extend(items)
-        click.echo(f"    {len(items)} entries (total so far: {len(all_items)})")
+        click.echo(f"  page {page + 1}  —  {len(items):,} new  —  {len(all_items):,} items total")
         delay = random.randint(10, 60)
-        click.echo(f"  Waiting {delay}s ...")
+        click.echo(f"  waiting {delay}s ...")
         time.sleep(delay)
         page += 1
     return all_items
@@ -244,8 +302,7 @@ def v3_resolve_domain(base_url: str) -> dict:
     resp.raise_for_status()
     entries = resp.json()
     if not entries:
-        click.echo(f"No domain record found for '{host}'.", err=True)
-        sys.exit(1)
+        raise ValueError(f"No domain record found for '{host}'.")
     return entries[0]
 
 
@@ -318,36 +375,39 @@ def crawl_v3(base_url: str, max_pages: int | None) -> list[dict]:
     token = v3_guest_login(onleihe_id, base_url)
 
     all_items: list[dict] = []
+    total_pages = 0
+    total_items = 0
     page = 0
 
     while True:
         if max_pages is not None and page >= max_pages:
             break
-        click.echo(f"  Fetching page {page} ...")
         try:
             data = v3_search_page(onleihe_id, page=page, token=token)
         except requests.exceptions.HTTPError as exc:
             if exc.response is not None and exc.response.status_code == 403:
-                click.echo("  Token expired, refreshing ...")
+                click.echo("  token expired, refreshing ...")
                 token = v3_guest_login(onleihe_id, base_url)
                 data = v3_search_page(onleihe_id, page=page, token=token)
             else:
                 raise
 
-        total_pages = data.get("totalPages", 0)
-        total_items = data.get("totalItems", 0)
-        if page == 0 and total_items:
-            click.echo(f"  Total catalog size: {total_items} entries ({total_pages} pages)")
+        total_pages = data.get("totalPages", 0) or total_pages
+        total_items = data.get("totalItems", 0) or total_items
 
         items = v3_parse_page(data)
         if not items:
             break
         all_items.extend(items)
-        click.echo(f"    {len(items)} entries (total so far: {len(all_items)})")
+        page_str  = f"{page + 1}/{total_pages}" if total_pages else str(page + 1)
+        items_str = f"{len(all_items):,}/{total_items:,}" if total_items else f"{len(all_items):,}"
+        click.echo(f"  page {page_str}  —  {len(items):,} new  —  {items_str} items total")
+        if total_items and len(all_items) >= total_items:
+            break
         if page + 1 >= total_pages:
             break
         delay = random.randint(10, 60)
-        click.echo(f"  Waiting {delay}s ...")
+        click.echo(f"  waiting {delay}s ...")
         time.sleep(delay)
         page += 1
 
@@ -358,15 +418,15 @@ def crawl_v3(base_url: str, max_pages: int | None) -> list[dict]:
 # CLI
 # ---------------------------------------------------------------------------
 
-@click.group()
+@click.group(context_settings={"max_content_width": 120})
 def cli():
     """onleihe-search – download and compare Onleihe library catalogs"""
 
 
-@cli.command()
+@cli.command("add-installation")
 @click.argument("url")
-def add(url: str):
-    """Add a new Onleihe installation. URL can be any page from that installation."""
+def add_installation(url: str):
+    """Register an Onleihe installation. URL can be any page from that installation."""
     try:
         base_url = normalize_url(url)
     except ValueError as e:
@@ -397,39 +457,144 @@ def add(url: str):
         conn.close()
 
 
+def _find_installation(conn: sqlite3.Connection, target: str):
+    """Return the installations row matching an integer ID or a URL, or None."""
+    try:
+        return conn.execute(
+            "SELECT id, name FROM installations WHERE id = ?", (int(target),)
+        ).fetchone()
+    except ValueError:
+        pass
+    try:
+        base_url = normalize_url(target)
+        return conn.execute(
+            "SELECT id, name FROM installations WHERE base_url = ?", (base_url,)
+        ).fetchone()
+    except ValueError:
+        pass
+    return None
+
+
+@cli.command("remove-installation")
+@click.argument("url")
+def remove_installation(url: str):
+    """Remove an installation and all its media."""
+    try:
+        base_url = normalize_url(url)
+    except ValueError as e:
+        click.echo(str(e), err=True)
+        sys.exit(1)
+
+    conn = db_connect()
+    row = conn.execute(
+        "SELECT id, name FROM installations WHERE base_url = ?", (base_url,)
+    ).fetchone()
+    if row is None:
+        click.echo(f"Not found: {base_url}", err=True)
+        conn.close()
+        sys.exit(1)
+    conn.execute("DELETE FROM installations WHERE id = ?", (row["id"],))
+    conn.commit()
+    conn.close()
+    click.echo(f"Removed: {row['name']} ({base_url})")
+
+
 def _crawl_one(conn: sqlite3.Connection, row: sqlite3.Row, pages: int | None) -> None:
     installation_id, name, base_url, version = row["id"], row["name"], row["base_url"], row["version"]
     click.echo(f"Crawling {name} ({version}) ...")
 
-    if version == "v2":
-        all_items = crawl_v2(base_url, max_pages=pages)
-    else:
-        all_items = crawl_v3(base_url, max_pages=pages)
+    try:
+        if version == "v2":
+            all_items = crawl_v2(base_url, max_pages=pages)
+        else:
+            all_items = crawl_v3(base_url, max_pages=pages)
+    except ValueError as exc:
+        click.echo(f"  skipped: {exc}", err=True)
+        return
 
     click.echo(f"Storing {len(all_items)} entries ...")
-    db_store_media(conn, installation_id, all_items)
-    conn.execute(
-        "UPDATE installations SET last_crawled = ? WHERE id = ?",
-        (datetime.now(timezone.utc).isoformat(), installation_id),
-    )
-    conn.commit()
+    with conn:
+        db_store_media(conn, installation_id, all_items)
+        conn.execute(
+            "UPDATE installations SET last_crawled = ? WHERE id = ?",
+            (datetime.now(timezone.utc).isoformat(), installation_id),
+        )
+    click.echo("Updating statistics cache ...")
+    STATS_CACHE_PATH.write_bytes(_compute_statistics())
     click.echo(f"Done. Preview (first 50):")
     for item in all_items[:50]:
         click.echo(f"  [{item['media_type']}] {item['title']} · {item['author']}")
 
 
-@cli.command()
-@click.argument("id", type=int, required=False)
-@click.option("--all", "all_installations", is_flag=True, help="Crawl all registered installations")
-@click.option("--pages", default=None, type=int, help="Limit number of pages (default: all)")
-def crawl(id: int | None, all_installations: bool, pages: int | None):
-    """Crawl one installation by ID, or all with --all."""
+@cli.command("list-installations")
+def list_installations():
+    """List installations with IDs and account flags."""
     conn = db_connect()
+    rows = conn.execute(
+        "SELECT id, name, base_url, has_account, last_crawled FROM installations ORDER BY name COLLATE NOCASE"
+    ).fetchall()
+    conn.close()
+    if not rows:
+        click.echo("No installations registered yet. Run 'add-installation' first.")
+        return
+    name_w = max(len(row["name"]) for row in rows)
+    url_w  = max(len(row["base_url"]) for row in rows)
+    click.echo(f"  {'ID':>3}  {'':1}  {'Name':<{name_w}}  {'URL':<{url_w}}  {'Last crawled'}")
+    click.echo(f"  {'—'*3}  {'—'}  {'—'*name_w}  {'—'*url_w}  {'—'*12}")
+    for row in rows:
+        mark = "★" if row["has_account"] else " "
+        crawled = (row["last_crawled"] or "never")[:19]
+        click.echo(f"  {row['id']:>3}  {mark}  {row['name']:<{name_w}}  {row['base_url']:<{url_w}}  {crawled}")
+
+
+@cli.command("auto-add-and-mark")
+@click.option("--all-file",  default="libraries-all.txt", show_default=True)
+@click.option("--mine-file", default="libraries.txt",     show_default=True)
+def auto_add_and_mark(all_file: str, mine_file: str):
+    """Register and mark installations from config files."""
+    conn = db_connect()
+    reg1, _,   skip1 = _register_from_file(conn, all_file,  mark=False)
+    reg2, mrk, skip2 = _register_from_file(conn, mine_file, mark=True)
+    conn.close()
+    total_reg  = reg1 + reg2
+    total_mrk  = mrk
+    total_skip = skip1 + skip2
+    parts = []
+    if total_reg:  parts.append(f"{total_reg} registered")
+    if total_mrk:  parts.append(f"{total_mrk} marked")
+    if total_skip: parts.append(f"{total_skip} skipped")
+    click.echo("Done." + (f" ({', '.join(parts)})" if parts else ""))
+
+
+@cli.command()
+@click.option("--all", "all_installations", is_flag=True, help="Crawl all registered installations")
+@click.option("--next", "pick_next", is_flag=True,
+              help="Crawl the one installation with the oldest last_crawled (round-robin)")
+@click.option("--pages", default=None, type=int, help="Limit number of pages (default: all)")
+def crawl(all_installations: bool, pick_next: bool, pages: int | None):
+    """Crawl registered installations (--next or --all)."""
+    conn = db_connect()
+
+    if pick_next:
+        row = conn.execute(
+            "SELECT id, name, base_url, version FROM installations "
+            "ORDER BY "
+            "  CASE WHEN has_account = 1 AND last_crawled IS NULL THEN 0 ELSE 1 END ASC, "
+            "  last_crawled ASC NULLS FIRST "
+            "LIMIT 1"
+        ).fetchone()
+        if row is None:
+            click.echo("No installations registered yet. Run 'add-installation' first.")
+            conn.close()
+            return
+        _crawl_one(conn, row, pages)
+        conn.close()
+        return
 
     if all_installations:
         rows = conn.execute("SELECT id, name, base_url, version FROM installations ORDER BY id").fetchall()
         if not rows:
-            click.echo("No installations registered yet. Run 'add' first.")
+            click.echo("No installations registered yet. Run 'add-installation' first.")
             conn.close()
             return
         for row in rows:
@@ -437,28 +602,246 @@ def crawl(id: int | None, all_installations: bool, pages: int | None):
         conn.close()
         return
 
-    if id is None:
-        rows = conn.execute("SELECT id, name, base_url, last_crawled FROM installations").fetchall()
-        if not rows:
-            click.echo("No installations registered yet. Run 'add' first.")
-        else:
-            for row in rows:
-                crawled = row["last_crawled"] or "never"
-                click.echo(f"  {row['id']:>3}  {row['name']}  ({row['base_url']})  last crawled: {crawled}")
-        conn.close()
-        return
+    click.echo("Use --all to crawl everything or --next for round-robin.")
+    conn.close()
 
-    row = conn.execute(
-        "SELECT id, name, base_url, version FROM installations WHERE id = ?", (id,)
-    ).fetchone()
 
+@cli.command("mark-installation")
+@click.argument("target")
+def mark_installation(target: str):
+    """Mark an installation as yours (by ID or URL)."""
+    conn = db_connect()
+    row = _find_installation(conn, target)
     if row is None:
-        click.echo(f"No installation with id {id}.", err=True)
+        click.echo(f"No installation found for '{target}'.", err=True)
         conn.close()
         sys.exit(1)
-
-    _crawl_one(conn, row, pages)
+    conn.execute("UPDATE installations SET has_account = 1 WHERE id = ?", (row["id"],))
+    conn.commit()
+    click.echo(f"Marked: {row['name']}")
     conn.close()
+
+
+@cli.command("unmark-installation")
+@click.argument("target")
+def unmark_installation(target: str):
+    """Remove the has-account flag (by ID or URL)."""
+    conn = db_connect()
+    row = _find_installation(conn, target)
+    if row is None:
+        click.echo(f"No installation found for '{target}'.", err=True)
+        conn.close()
+        sys.exit(1)
+    conn.execute("UPDATE installations SET has_account = 0 WHERE id = ?", (row["id"],))
+    conn.commit()
+    click.echo(f"Unmarked: {row['name']}")
+    conn.close()
+
+
+def _compute_statistics() -> bytes:
+    conn = db_connect()
+    libs = conn.execute(
+        "SELECT id, name, base_url, version, last_crawled FROM installations ORDER BY name COLLATE NOCASE"
+    ).fetchall()
+    groups = conn.execute(
+        "SELECT COALESCE(media_type,'') AS mt, "
+        "GROUP_CONCAT(DISTINCT installation_id) AS lib_ids "
+        "FROM media "
+        "GROUP BY title, COALESCE(subtitle,''), COALESCE(author,''), COALESCE(media_type,'')"
+    ).fetchall()
+    conn.close()
+    lib_ids = [lib["id"] for lib in libs]
+    lib_id_set = set(lib_ids)
+    counts: dict = {lid: {"n": 0, "uniq": 0} for lid in lib_ids}
+    type_counts: dict = {lid: {} for lid in lib_ids}
+    overlap: dict = {}
+    total = len(groups)
+    for g in groups:
+        ids = sorted(int(x) for x in g["lib_ids"].split(",") if int(x) in lib_id_set)
+        mt = g["mt"]
+        is_uniq = len(ids) == 1
+        for lid in ids:
+            counts[lid]["n"] += 1
+            if is_uniq:
+                counts[lid]["uniq"] += 1
+            type_counts[lid][mt] = type_counts[lid].get(mt, 0) + 1
+        for i, a in enumerate(ids):
+            for b in ids[i + 1:]:
+                k = (a, b)
+                overlap[k] = overlap.get(k, 0) + 1
+    lib_stats = [
+        {"id": lib["id"], "name": lib["name"], "url": lib["base_url"],
+         "version": lib["version"], "crawled": lib["last_crawled"] or "",
+         "n": counts[lib["id"]]["n"],
+         "unique": counts[lib["id"]]["uniq"],
+         "shared": counts[lib["id"]]["n"] - counts[lib["id"]]["uniq"],
+         "pct": f"{counts[lib['id']]['n'] / total * 100:.1f}" if total else "0.0"}
+        for lib in libs
+    ]
+    all_types = sorted({mt for tc in type_counts.values() for mt in tc})
+    type_rows = [
+        {"mt": mt, "counts": [type_counts.get(lid, {}).get(mt, 0) for lid in lib_ids]}
+        for mt in all_types
+    ]
+    matrix = [
+        [overlap.get((min(a, b), max(a, b)), None) if j < i else None
+         for j, b in enumerate(lib_ids)]
+        for i, a in enumerate(lib_ids)
+    ]
+    return json.dumps(
+        {"total": total, "libs": lib_stats, "type_rows": type_rows, "overlap": matrix},
+        ensure_ascii=False,
+    ).encode()
+
+
+@cli.command()
+@click.option("--host", default="127.0.0.1", show_default=True)
+@click.option("--port", default=8080, show_default=True, type=int)
+def serve(host: str, port: int):
+    """Serve the search UI with live account management."""
+    import json as _json
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    def _libraries_with_counts() -> list:
+        conn = db_connect()
+        libs = conn.execute(
+            "SELECT i.id, i.name, i.base_url, i.version, i.has_account, i.last_crawled, "
+            "COUNT(m.id) as cnt "
+            "FROM installations i LEFT JOIN media m ON m.installation_id = i.id "
+            "GROUP BY i.id ORDER BY i.name COLLATE NOCASE"
+        ).fetchall()
+        conn.close()
+        return [
+            {"id": lib["id"], "name": lib["name"], "url": lib["base_url"],
+             "version": lib["version"], "has_account": bool(lib["has_account"]),
+             "crawled": lib["last_crawled"] or "", "count": lib["cnt"]}
+            for lib in libs
+        ]
+
+    def make_html() -> str:
+        libs = _libraries_with_counts()
+        inject = (
+            "<script>const SERVER_MODE = true;\n"
+            f"const LIBRARIES = {_json.dumps(libs, ensure_ascii=False)};\n"
+            "</script>"
+        )
+        html = _build_html("unused")
+        return html.replace('<script src="database.js?t=unused"></script>', inject)
+
+    def _api_search(params: dict) -> bytes:
+        from urllib.parse import unquote_plus
+        q = unquote_plus(params.get("q", [""])[0]).strip().lower()
+        mt = params.get("type", [""])[0]
+        mine_only = params.get("mine", ["0"])[0] == "1"
+        limit = min(int(params.get("limit", ["50"])[0]), 200)
+        offset = int(params.get("offset", ["0"])[0])
+        conn = db_connect()
+        conds, args = [], []
+        if q:
+            conds.append(
+                "(LOWER(m.title) LIKE ? OR LOWER(COALESCE(m.subtitle,'')) LIKE ? OR LOWER(COALESCE(m.author,'')) LIKE ?)"
+            )
+            pq = f"%{q}%"
+            args += [pq, pq, pq]
+        if mt:
+            conds.append("m.media_type = ?")
+            args.append(mt)
+        if mine_only:
+            mine_ids = [r[0] for r in conn.execute(
+                "SELECT id FROM installations WHERE has_account = 1"
+            ).fetchall()]
+            if not mine_ids:
+                conn.close()
+                return _json.dumps({"results": [], "total": 0}, ensure_ascii=False).encode()
+            placeholders = ",".join("?" * len(mine_ids))
+            conds.append(f"m.installation_id IN ({placeholders})")
+            args.extend(mine_ids)
+        where = ("WHERE " + " AND ".join(conds)) if conds else ""
+        total = conn.execute(
+            f"SELECT COUNT(DISTINCT m.title||'|'||COALESCE(m.subtitle,'')||'|'"
+            f"||COALESCE(m.author,'')||'|'||COALESCE(m.media_type,'')) "
+            f"FROM media m {where}",
+            args,
+        ).fetchone()[0]
+        rows = conn.execute(
+            f"SELECT m.title, m.subtitle, m.author, m.media_type, "
+            f"GROUP_CONCAT(DISTINCT m.installation_id) AS lib_ids "
+            f"FROM media m {where} "
+            f"GROUP BY m.title, COALESCE(m.subtitle,''), COALESCE(m.author,''), COALESCE(m.media_type,'') "
+            f"ORDER BY m.title LIMIT ? OFFSET ?",
+            args + [limit, offset],
+        ).fetchall()
+        conn.close()
+        results = [
+            {"t": r["title"], "s": r["subtitle"] or "", "a": r["author"] or "",
+             "m": r["media_type"] or "", "l": [int(x) for x in r["lib_ids"].split(",")]}
+            for r in rows
+        ]
+        return _json.dumps({"results": results, "total": total}, ensure_ascii=False).encode()
+
+    def _api_statistics() -> bytes:
+        if STATS_CACHE_PATH.exists():
+            return STATS_CACHE_PATH.read_bytes()
+        data = _compute_statistics()
+        STATS_CACHE_PATH.write_bytes(data)
+        return data
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass  # silence per-request noise
+
+        def log_error(self, fmt, *args):
+            click.echo(f"  error: {fmt % args}", err=True)
+
+        def _send(self, code: int, ctype: str, body: bytes) -> None:
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # client cancelled the request (AbortController)
+
+        def do_GET(self):
+            from urllib.parse import urlparse, parse_qs
+            parsed = urlparse(self.path)
+            qs = parse_qs(parsed.query)
+            if parsed.path in ("/", "/index.html"):
+                self._send(200, "text/html; charset=utf-8", make_html().encode())
+            elif parsed.path == "/api/search":
+                self._send(200, "application/json; charset=utf-8", _api_search(qs))
+            elif parsed.path == "/api/statistics":
+                self._send(200, "application/json; charset=utf-8", _api_statistics())
+            elif parsed.path == "/api/libraries":
+                body = _json.dumps(_libraries_with_counts(), ensure_ascii=False).encode()
+                self._send(200, "application/json; charset=utf-8", body)
+            else:
+                self._send(404, "text/plain", b"Not found")
+
+        def do_POST(self):
+            if self.path == "/api/account":
+                length = int(self.headers.get("Content-Length", 0))
+                data = _json.loads(self.rfile.read(length))
+                inst_id = int(data["id"])
+                has_account = int(bool(data["has_account"]))
+                conn = db_connect()
+                conn.execute(
+                    "UPDATE installations SET has_account = ? WHERE id = ?",
+                    (has_account, inst_id),
+                )
+                conn.commit()
+                conn.close()
+                self._send(200, "application/json", b'{"ok":true}')
+            else:
+                self._send(404, "text/plain", b"Not found")
+
+    server = HTTPServer((host, port), Handler)
+    click.echo(f"Serving at http://{host}:{port}/  (Ctrl+C to stop)")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        click.echo("\nStopped.")
 
 
 @cli.command()
@@ -484,7 +867,7 @@ def statistics(output: str):
         inst_id = row["id"]
         lib_names[inst_id] = row["name"]
         items = conn.execute(
-            "SELECT title, author, media_type FROM media WHERE installation_id = ?",
+            "SELECT title, subtitle, author, media_type FROM media WHERE installation_id = ?",
             (inst_id,),
         ).fetchall()
         lib_sets[inst_id] = {
@@ -603,7 +986,7 @@ def statistics(output: str):
 @click.option("--type", "media_type", default=None,
               help="Restrict to a media type, e.g. ebook, eaudio, emagazin")
 def find_cmd(query: str, media_type: str | None):
-    """Search titles and authors across all downloaded catalogs."""
+    """Search media across all catalogs directly in CLI."""
     conn = db_connect()
 
     sql = """
@@ -635,7 +1018,7 @@ def find_cmd(query: str, media_type: str | None):
     for (title, subtitle, author, mt), libs in sorted(groups.items()):
         sub_str    = f": {subtitle}" if subtitle else ""
         author_str = f" · {author}" if author else ""
-        click.echo(f"  [{mt}] {title}{sub_str}{author_str}  ({', '.join(libs)})")
+        click.echo(f"  [{mt}] {title}{sub_str}{author_str}  ({', '.join(sorted(libs, key=str.casefold))})")
 
     click.echo(f"\n{len(groups)} result(s).")
 
@@ -653,155 +1036,320 @@ h1 { padding: 1rem 1.5rem 0.5rem; font-size: 1.4rem; color: #222; }
 .tabs { display: flex; padding: 0 1.5rem; border-bottom: 2px solid #ddd; margin-bottom: 1rem; }
 .tab { padding: 0.5rem 1.2rem; border: none; background: none; cursor: pointer; font-size: 15px; color: #555; border-bottom: 3px solid transparent; margin-bottom: -2px; }
 .tab.active { color: #0057a8; border-bottom-color: #0057a8; font-weight: 600; }
+.tab.loading::after { content: ''; display: inline-block; width: 0.55em; height: 0.55em; border: 2px solid currentColor; border-top-color: transparent; border-radius: 50%; margin-left: 0.4em; vertical-align: middle; animation: spin 0.7s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
 .pane { padding: 0 1.5rem 2rem; }
-.controls { display: flex; gap: 0.75rem; margin-bottom: 1rem; flex-wrap: wrap; }
+.controls { display: flex; gap: 0.75rem; margin-bottom: 1rem; flex-wrap: wrap; align-items: center; }
 #query { flex: 1; min-width: 200px; padding: 0.5rem 0.75rem; border: 1px solid #ccc; border-radius: 4px; font-size: 15px; }
 #query:focus { outline: 2px solid #0057a8; border-color: transparent; }
 select { padding: 0.5rem 0.75rem; border: 1px solid #ccc; border-radius: 4px; font-size: 15px; background: white; }
+.toggle-label { display: flex; align-items: center; gap: 0.4rem; font-size: 15px; cursor: pointer; white-space: nowrap; user-select: none; }
+.toggle-label input[type=checkbox] { cursor: pointer; width: 1rem; height: 1rem; accent-color: #0057a8; }
 .info { color: #555; font-size: 0.9rem; margin-bottom: 0.75rem; min-height: 1.3em; }
 table { width: 100%; border-collapse: collapse; background: white; border-radius: 6px; overflow: hidden; box-shadow: 0 1px 3px rgba(0,0,0,.1); }
-th { background: #e8eef5; text-align: left; padding: 0.6rem 0.75rem; font-size: 0.85rem; color: #444; white-space: nowrap; }
+th { background: #e8eef5; text-align: left; padding: 0.6rem 0.75rem; font-size: 0.85rem; color: #444; white-space: nowrap; position: sticky; top: 0; z-index: 1; box-shadow: 0 1px 0 #c8d8e8; }
+#loading-more { text-align: center; padding: 0.75rem; color: #666; font-size: 0.9rem; display: none; }
 td { padding: 0.5rem 0.75rem; border-top: 1px solid #eee; vertical-align: top; }
 tr:hover td { background: #fafcff; }
 .badge { display: inline-block; padding: 0.1rem 0.4rem; border-radius: 3px; font-size: 0.8rem; background: #dde8f4; color: #224; }
 .libs { font-size: 0.85rem; color: #555; }
 .sub  { font-size: 0.85rem; color: #666; }
-.stat-section { margin-bottom: 2rem; }
+.stat-section { margin-bottom: 2rem; overflow-x: auto; -webkit-overflow-scrolling: touch; }
 .stat-section h2 { font-size: 1rem; font-weight: 600; margin-bottom: 0.6rem; color: #333; }
+.stat-section table { width: auto; min-width: 100%; }
 .summary { font-size: 1.1rem; margin-bottom: 1rem; }
 .meta { color: #666; font-size: 0.85rem; margin-bottom: 1.5rem; }
+a { color: #0057a8; text-decoration: none; }
+a:hover { text-decoration: underline; }
 </style>
 </head>
 <body>
 <h1>onleihe-search</h1>
 <div class="tabs">
-  <button class="tab active" onclick="showTab('search',this)">Search</button>
-  <button class="tab" onclick="showTab('stats',this)">Statistics</button>
+  <button id="tab-search" class="tab active" onclick="showTab('search',this)">Search</button>
+  <button id="tab-stats"  class="tab" onclick="showTab('stats',this)">Statistics</button>
 </div>
 <div id="pane-search" class="pane">
   <div class="controls">
-    <input id="query" type="search" placeholder="Title or author …" oninput="search()" autofocus>
+    <input id="query" type="search" placeholder="Title or author …" oninput="scheduleSearch()" autofocus autocomplete="off">
     <select id="type-filter" onchange="search()"><option value="">All media types</option></select>
+    <label class="toggle-label">
+      <input type="checkbox" id="mine-only" onchange="search()" checked>
+      My libraries only
+    </label>
   </div>
   <div id="info" class="info"></div>
   <table>
     <thead><tr><th>Title</th><th>Author</th><th>Type</th><th>Libraries</th></tr></thead>
     <tbody id="tbody"></tbody>
   </table>
+  <div id="loading-more">Loading more…</div>
+  <div id="scroll-sentinel" style="height:1px"></div>
 </div>
 <div id="pane-stats" class="pane" style="display:none"></div>
 <script src="database.js?t=__TIMESTAMP__"></script>
 <script>
 const LIB = Object.fromEntries(LIBRARIES.map(l => [l.id, l.name]));
-const MAX = 500;
+const MAX = 100;
+let _searchTimer  = null;
+let _searchCtrl   = null;
+let _searchState  = null;  // {q, mt, mineOnly, offset, total, hits?}
+let _loadingMore  = false;
+let _scrollObs    = null;
+let _statsPromise = null;  // prefetch in background on page load
+
+document.getElementById('query').value = '';
+document.getElementById('type-filter').value = '';
+document.getElementById('mine-only').checked = true;
+
+if (typeof SERVER_MODE !== 'undefined') {
+  document.getElementById('tab-stats').classList.add('loading');
+  _statsPromise = fetch('/api/statistics').then(r => r.json()).catch(() => null)
+    .finally(() => document.getElementById('tab-stats').classList.remove('loading'));
+}
+
+function isMyLib(id) {
+  return !!(LIBRARIES.find(l => l.id === id) || {}).has_account;
+}
+function toggleAccount(id, val) {
+  if (typeof SERVER_MODE === 'undefined') return;
+  const lib = LIBRARIES.find(l => l.id === id);
+  if (lib) lib.has_account = val;
+  fetch('/api/account', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({id, has_account: val}),
+  }).catch(() => { alert('Failed to save. Please try again.'); });
+  if (document.getElementById('mine-only').checked) search();
+}
 
 function showTab(name, btn) {
   document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
   btn.classList.add('active');
-  document.getElementById('pane-search').style.display = name === 'search' ? '' : 'none';
-  document.getElementById('pane-stats').style.display  = name === 'stats'  ? '' : 'none';
+  ['search', 'stats'].forEach(n =>
+    document.getElementById('pane-' + n).style.display = n === name ? '' : 'none'
+  );
   if (name === 'stats' && !document.getElementById('pane-stats').dataset.built) buildStats();
 }
 
 (function initFilter() {
-  const types = [...new Set(MEDIA.map(m => m.m).filter(Boolean))].sort();
+  const types = typeof MEDIA !== 'undefined'
+    ? [...new Set(MEDIA.map(m => m.m).filter(Boolean))].sort()
+    : ['eaudio', 'ecomic', 'ebook', 'elearning', 'emagazin', 'emusic', 'epaper', 'evideo'];
   const sel = document.getElementById('type-filter');
   types.forEach(t => { const o = document.createElement('option'); o.value = t; o.textContent = t; sel.appendChild(o); });
 })();
 
-function search() {
-  const q  = document.getElementById('query').value.trim().toLowerCase();
-  const mt = document.getElementById('type-filter').value;
+function scheduleSearch() {
+  if (typeof SERVER_MODE === 'undefined') { search(); return; }
+  clearTimeout(_searchTimer);
+  _searchTimer = setTimeout(search, 300);
+}
+
+async function search() {
+  const q        = document.getElementById('query').value.trim();
+  const mt       = document.getElementById('type-filter').value;
+  const mineOnly = document.getElementById('mine-only').checked;
+  const info     = document.getElementById('info');
+  const tbody    = document.getElementById('tbody');
+  if (!q && !mt && !mineOnly) { tbody.innerHTML = ''; info.textContent = ''; _searchState = null; return; }
+
+  if (typeof SERVER_MODE !== 'undefined') {
+    if (_searchCtrl) _searchCtrl.abort();
+    _searchCtrl = new AbortController();
+    _searchState = {q, mt, mineOnly, offset: 0, total: 0};
+    info.textContent = 'Searching…';
+    document.getElementById('tab-search').classList.add('loading');
+    try {
+      const params = new URLSearchParams({q, type: mt, mine: mineOnly ? '1' : '0', limit: MAX, offset: 0});
+      const data = await fetch('/api/search?' + params, {signal: _searchCtrl.signal}).then(r => r.json());
+      _searchState.total = data.total;
+      _searchState.offset = data.results.length;
+      _renderResults(data.results, data.total, false);
+    } catch (err) {
+      if (err.name !== 'AbortError') info.textContent = 'Search failed.';
+    } finally {
+      document.getElementById('tab-search').classList.remove('loading');
+    }
+  } else {
+    const ql = q.toLowerCase();
+    const hits = MEDIA.filter(m =>
+      (!q        || m.t.toLowerCase().includes(ql) || (m.s && m.s.toLowerCase().includes(ql)) || (m.a||'').toLowerCase().includes(ql)) &&
+      (!mt       || m.m === mt) &&
+      (!mineOnly || m.l.some(id => isMyLib(id)))
+    );
+    _searchState = {hits, offset: Math.min(MAX, hits.length), total: hits.length};
+    _renderResults(hits.slice(0, MAX), hits.length, false);
+  }
+}
+
+async function loadMore() {
+  if (!_searchState || _loadingMore) return;
+  if (_searchState.offset >= _searchState.total) return;
+  _loadingMore = true;
+  document.getElementById('loading-more').style.display = 'block';
+  if (typeof SERVER_MODE !== 'undefined') {
+    document.getElementById('tab-search').classList.add('loading');
+    try {
+      const {q, mt, mineOnly, offset} = _searchState;
+      const ctrl = new AbortController();
+      const params = new URLSearchParams({q, type: mt, mine: mineOnly ? '1' : '0', limit: MAX, offset});
+      const data = await fetch('/api/search?' + params, {signal: ctrl.signal}).then(r => r.json());
+      _searchState.offset += data.results.length;
+      _renderResults(data.results, _searchState.total, true);
+    } catch (err) { /* ignore */ } finally {
+      document.getElementById('tab-search').classList.remove('loading');
+    }
+  } else {
+    const {hits, offset, total} = _searchState;
+    const next = hits.slice(offset, offset + MAX);
+    _searchState.offset = Math.min(offset + MAX, total);
+    _renderResults(next, total, true);
+  }
+  document.getElementById('loading-more').style.display = 'none';
+  _loadingMore = false;
+}
+
+function _setupScrollObserver(hasMore) {
+  if (_scrollObs) { _scrollObs.disconnect(); _scrollObs = null; }
+  if (!hasMore) return;
+  const sentinel = document.getElementById('scroll-sentinel');
+  if (!sentinel) return;
+  _scrollObs = new IntersectionObserver(entries => {
+    if (entries[0].isIntersecting) loadMore();
+  }, {rootMargin: '200px'});
+  _scrollObs.observe(sentinel);
+}
+
+function _renderResults(hits, total, append) {
   const info  = document.getElementById('info');
   const tbody = document.getElementById('tbody');
-  if (!q && !mt) { tbody.innerHTML = ''; info.textContent = ''; return; }
-  const hits = MEDIA.filter(m =>
-    (!q  || m.t.toLowerCase().includes(q) || (m.s && m.s.toLowerCase().includes(q)) || m.a.toLowerCase().includes(q)) &&
-    (!mt || m.m === mt)
-  );
-  if (!hits.length) { info.textContent = 'No results.'; tbody.innerHTML = ''; return; }
-  info.textContent = hits.length <= MAX
-    ? hits.length + ' result' + (hits.length === 1 ? '' : 's')
-    : 'Showing ' + MAX + ' of ' + hits.length.toLocaleString('en') + ' results';
-  tbody.innerHTML = hits.slice(0, MAX).map(m => {
+  if (!append && !hits.length) {
+    info.textContent = 'No results.';
+    tbody.innerHTML = '';
+    _setupScrollObserver(false);
+    return;
+  }
+  const rows = hits.map(m => {
     const title = e(m.t) + (m.s ? '<br><span class="sub">' + e(m.s) + '</span>' : '');
     return '<tr><td>' + title + '</td><td>' + e(m.a) + '</td><td><span class="badge">' + e(m.m) +
-      '</span></td><td class="libs">' + e(m.l.map(id => LIB[id] || id).join(', ')) + '</td></tr>';
+      '</span></td><td class="libs">' +
+      m.l.map(id => ({id, name: LIB[id] || String(id)}))
+         .sort((a,b) => a.name.localeCompare(b.name, undefined, {sensitivity:'base'}))
+         .map(({id, name}) => isMyLib(id) ? '<strong>' + e(name) + '</strong>' : e(name))
+         .join(', ') +
+      '</td></tr>';
   }).join('');
+  if (append) tbody.insertAdjacentHTML('beforeend', rows);
+  else        tbody.innerHTML = rows;
+  const loaded = tbody.querySelectorAll('tr').length;
+  info.textContent = loaded >= total
+    ? fmt(total) + ' result' + (total === 1 ? '' : 's')
+    : 'Showing ' + fmt(loaded) + ' of ' + fmt(total);
+  _setupScrollObserver(loaded < total);
 }
 
 function e(s) { return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 function fmt(n) { return Number(n).toLocaleString('en'); }
 
-function buildStats() {
+
+async function buildStats() {
   const pane = document.getElementById('pane-stats');
   pane.dataset.built = '1';
-  const total = MEDIA.length;
+  let data;
+  if (typeof SERVER_MODE !== 'undefined') {
+    pane.innerHTML = '<p class="info">Loading…</p>';
+    document.getElementById('tab-stats').classList.add('loading');
+    data = await (_statsPromise || fetch('/api/statistics').then(r => r.json()));
+    document.getElementById('tab-stats').classList.remove('loading');
+  } else {
+    const total = MEDIA.length;
+    const libStats = LIBRARIES.map(lib => {
+      const mine   = MEDIA.filter(m => m.l.includes(lib.id));
+      const unique = mine.filter(m => m.l.length === 1).length;
+      return {id: lib.id, name: lib.name, crawled: lib.crawled, n: mine.length, unique,
+              shared: mine.length - unique, pct: total ? (mine.length/total*100).toFixed(1) : '0.0'};
+    });
+    const allTypes = [...new Set(MEDIA.map(m => m.m).filter(Boolean))].sort();
+    data = {
+      total,
+      libs: libStats,
+      type_rows: allTypes.map(mt => ({mt, counts: LIBRARIES.map(lib =>
+        MEDIA.filter(m => m.m === mt && m.l.includes(lib.id)).length)})),
+      overlap: LIBRARIES.map((libI, i) => LIBRARIES.map((libJ, j) =>
+        j < i ? MEDIA.filter(m => m.l.includes(libI.id) && m.l.includes(libJ.id)).length : null)),
+    };
+  }
+  _renderStats(data);
+}
 
-  const libStats = LIBRARIES.map(lib => {
-    const mine   = MEDIA.filter(m => m.l.includes(lib.id));
-    const unique = mine.filter(m => m.l.length === 1).length;
-    return { id: lib.id, name: lib.name, crawled: lib.crawled, n: mine.length, unique, shared: mine.length - unique,
-             pct: total ? (mine.length / total * 100).toFixed(1) : '0.0' };
-  });
+function _libLink(l) {
+  const label = l.url
+    ? '<a href="' + e(l.url) + '" target="_blank" rel="noopener">' + e(l.name) + '</a>'
+    : e(l.name);
+  return label + (l.version ? ' <span class="meta">(' + e(l.version) + ')</span>' : '');
+}
 
-  const allTypes = [...new Set(MEDIA.map(m => m.m).filter(Boolean))].sort();
-  const typeRows = allTypes.map(mt => ({
-    mt, counts: LIBRARIES.map(lib => MEDIA.filter(m => m.m === mt && m.l.includes(lib.id)).length)
-  }));
-
-  // precompute overlap[i][j] for the lower-triangle matrix
-  const overlap = LIBRARIES.map((libI, i) =>
-    LIBRARIES.map((libJ, j) =>
-      j < i ? MEDIA.filter(m => m.l.includes(libI.id) && m.l.includes(libJ.id)).length : null
-    )
-  );
-
-  const crawlDates = LIBRARIES.map(l => e(l.name) + ': ' + (l.crawled ? l.crawled.slice(0,10) : '–')).join(' · ');
-  let h = '<p class="summary">' + fmt(total) + ' entries across ' + LIBRARIES.length + ' libraries</p>';
-  h += '<p class="meta">' + crawlDates + '</p>';
-
-  h += '<div class="stat-section"><h2>Libraries</h2><table>' +
-    '<thead><tr><th>Library</th><th style="text-align:right">Titles</th>' +
-    '<th style="text-align:right">Exclusive</th><th style="text-align:right">Shared</th>' +
-    '<th style="text-align:right">Share</th></tr></thead><tbody>';
-  libStats.forEach(s => {
-    h += '<tr><td>' + e(s.name) + '</td><td style="text-align:right">' + fmt(s.n) +
-         '</td><td style="text-align:right">' + fmt(s.unique) +
-         '</td><td style="text-align:right">' + fmt(s.shared) +
-         '</td><td style="text-align:right">' + s.pct + ' %</td></tr>';
+function _renderStats(data) {
+  const pane = document.getElementById('pane-stats');
+  let h = '<p class="summary">' + fmt(data.total) + ' entries across ' + data.libs.length + ' libraries</p>';
+  const editable = typeof SERVER_MODE !== 'undefined';
+  h += '<div class="stat-section"><table>'
+     + '<thead><tr><th>Library</th><th style="text-align:right">Titles</th>'
+     + '<th style="text-align:right">Exclusive</th><th style="text-align:right">Shared</th>'
+     + '<th style="text-align:right">Share</th><th>Last crawled</th>'
+     + '<th style="text-align:center">My account</th></tr></thead><tbody>';
+  data.libs.forEach(s => {
+    const crawled = s.crawled ? s.crawled.slice(0, 10) : '–';
+    h += '<tr><td>' + _libLink(s) + '</td><td style="text-align:right">' + fmt(s.n)
+       + '</td><td style="text-align:right">' + fmt(s.unique)
+       + '</td><td style="text-align:right">' + fmt(s.shared)
+       + '</td><td style="text-align:right">' + s.pct + ' %'
+       + '</td><td>' + crawled
+       + '</td><td style="text-align:center"><input type="checkbox"' + (isMyLib(s.id) ? ' checked' : '')
+       + (editable ? ' onchange="toggleAccount(' + s.id + ',this.checked)"'
+                   : ' disabled title="Start serve to enable editing"')
+       + '></td></tr>';
   });
   h += '</tbody></table></div>';
-
-  if (allTypes.length) {
+  if (data.type_rows.length) {
     h += '<div class="stat-section"><h2>Media types</h2><table><thead><tr><th>Type</th>';
-    LIBRARIES.forEach(l => { h += '<th style="text-align:right">' + e(l.name) + '</th>'; });
+    data.libs.forEach(l => { h += '<th style="text-align:right">' + _libLink(l) + '</th>'; });
     h += '</tr></thead><tbody>';
-    typeRows.forEach(row => {
+    data.type_rows.forEach(row => {
       h += '<tr><td><span class="badge">' + e(row.mt) + '</span></td>';
       row.counts.forEach(c => { h += '<td style="text-align:right">' + fmt(c) + '</td>'; });
       h += '</tr>';
     });
     h += '</tbody></table></div>';
   }
-
-  if (LIBRARIES.length >= 2) {
-    // lower-triangle matrix: column headers are libs 0..n-2, rows start at lib 1
+  if (data.libs.length >= 2) {
+    const flatVals = data.overlap.flat().filter(v => v !== null && v > 0);
+    const maxOv = flatVals.length ? Math.max(...flatVals) : 1;
+    const ovStyle = (val) => {
+      if (val === null) return 'background:#f5f5f5';
+      if (val === 0)    return 'text-align:right';
+      const t = val / maxOv;
+      const r = Math.round(255 - t * (255 - 37));
+      const g = Math.round(255 - t * (255 - 99));
+      const b = Math.round(255 - t * (255 - 235));
+      const fg = t > 0.55 ? '#fff' : '#000';
+      return `text-align:right;background:rgb(${r},${g},${b});color:${fg}`;
+    };
     h += '<div class="stat-section"><h2>Overlap</h2><table><thead><tr><th></th>';
-    LIBRARIES.slice(0, -1).forEach(l => { h += '<th style="text-align:right">' + e(l.name) + '</th>'; });
+    data.libs.slice(0, -1).forEach(l => { h += '<th style="text-align:right">' + _libLink(l) + '</th>'; });
     h += '</tr></thead><tbody>';
-    LIBRARIES.forEach((lib, i) => {
+    data.libs.forEach((lib, i) => {
       if (i === 0) return;
-      h += '<tr><td>' + e(lib.name) + '</td>';
-      for (let j = 0; j < LIBRARIES.length - 1; j++) {
-        if (j < i) h += '<td style="text-align:right">' + fmt(overlap[i][j]) + '</td>';
+      h += '<tr><td>' + _libLink(lib) + '</td>';
+      for (let j = 0; j < data.libs.length - 1; j++) {
+        if (j < i) h += '<td style="' + ovStyle(data.overlap[i][j]) + '">' + fmt(data.overlap[i][j]) + '</td>';
         else       h += '<td style="background:#f5f5f5"></td>';
       }
       h += '</tr>';
     });
     h += '</tbody></table></div>';
   }
-
   pane.innerHTML = h;
 }
 </script>
@@ -816,7 +1364,7 @@ def _build_html(timestamp: str) -> str:
 @cli.command("export")
 @click.argument("output_dir", default=".", metavar="DIR")
 def export_cmd(output_dir: str):
-    """Export catalog to a static web page."""
+    """Export catalog to a static web page (account checkboxes are read-only; use 'serve' for interactive management)."""
     import json as _json
 
     out = Path(output_dir)
@@ -824,7 +1372,7 @@ def export_cmd(output_dir: str):
 
     conn = db_connect()
     libs = conn.execute(
-        "SELECT id, name, last_crawled FROM installations ORDER BY id"
+        "SELECT id, name, base_url, has_account, last_crawled FROM installations ORDER BY name COLLATE NOCASE"
     ).fetchall()
     rows = conn.execute(
         "SELECT title, subtitle, author, media_type, installation_id FROM media ORDER BY title, subtitle"
@@ -837,7 +1385,9 @@ def export_cmd(output_dir: str):
         groups.setdefault(key, set()).add(row["installation_id"])
 
     libraries_data = [
-        {"id": lib["id"], "name": lib["name"], "crawled": lib["last_crawled"] or ""}
+        {"id": lib["id"], "name": lib["name"], "url": lib["base_url"],
+         "version": lib["version"], "has_account": bool(lib["has_account"]),
+         "crawled": lib["last_crawled"] or ""}
         for lib in libs
     ]
     media_data = [
