@@ -43,6 +43,7 @@ https://ethek.onleihe.com/
 https://fes.onleihe.de/
 https://franken.onleihe.de/
 https://freiburg.onleihe.de/
+https://gks-berlin.onleihe.de/
 https://goethe-institut.onleihe.de/
 https://goettingen.onleihe.de/
 https://gruenwald.onleihe.de/
@@ -69,11 +70,13 @@ https://libell-e-nord.onleihe.de/
 https://libell-e-sued.onleihe.de/
 https://lies-e.onleihe.de/
 https://lisando.onleihe.de/
+https://lmscloud.onleihe.de/
 https://los24.onleihe.de/
 https://ludwigsburg.onleihe.de/
 https://luxembourg.onleihe.com/
 https://mecklenburg-vorpommern.onleihe.de/
 https://media2go.onleihe.com/
+https://mediabox.onleihe.de/
 https://medien-laden.onleihe.de/
 https://metropolbib.onleihe.de/
 https://mettmann.onleihe.de/

@@ -1054,11 +1054,18 @@ tr:hover td { background: #fafcff; }
 .badge { display: inline-block; padding: 0.1rem 0.4rem; border-radius: 3px; font-size: 0.8rem; background: #dde8f4; color: #224; }
 .libs { font-size: 0.85rem; color: #555; }
 .sub  { font-size: 0.85rem; color: #666; }
-.stat-section { margin-bottom: 2rem; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.stat-section { margin-bottom: 2rem; }
 .stat-section h2 { font-size: 1rem; font-weight: 600; margin-bottom: 0.6rem; color: #333; }
-.stat-section table { width: auto; min-width: 100%; }
+/* Scrolls in both directions so the sticky header stays visible inside it */
+.stat-scroll { overflow: auto; max-height: calc(100vh - 2rem); border-radius: 6px; box-shadow: 0 1px 3px rgba(0,0,0,.1); -webkit-overflow-scrolling: touch; }
+.stat-scroll table { width: auto; min-width: 100%; overflow: visible; border-radius: 0; box-shadow: none; }
 .summary { font-size: 1.1rem; margin-bottom: 1rem; }
 .meta { color: #666; font-size: 0.85rem; margin-bottom: 1.5rem; }
+th.sortable { cursor: pointer; user-select: none; }
+th.sortable:hover { background: #dbe5f0; }
+th.sortable::after { content: '⇅'; margin-left: 0.3em; color: #aaa; }
+th.sortable.asc::after  { content: '▲'; color: #0057a8; }
+th.sortable.desc::after { content: '▼'; color: #0057a8; }
 a { color: #0057a8; text-decoration: none; }
 a:hover { text-decoration: underline; }
 </style>
@@ -1290,39 +1297,93 @@ function _libLink(l) {
   return label + (l.version ? ' <span class="meta">(' + e(l.version) + ')</span>' : '');
 }
 
+// ---- Sortable tables ------------------------------------------------------
+// A table is registered under an id with its columns and rows. Each column:
+//   {key, label (HTML), align, numeric, value(row) -> sort key, cell(row) -> inner HTML}
+// The sort state is kept per table id (by column key), so it survives re-renders.
+// Header clicks are handled by one delegated listener (see bottom of script).
+const _tables = {};
+
+function _sortedRows(t) {
+  const col = t.cols.find(c => c.key === t.sort.key) || t.cols[0];
+  const byName = (a, b) => a.name.localeCompare(b.name, undefined, {sensitivity: 'base'});
+  return [...t.rows].sort((a, b) => {
+    const va = col.value(a), vb = col.value(b);
+    const cmp = col.numeric ? va - vb : String(va).localeCompare(String(vb), undefined, {sensitivity: 'base'});
+    return (cmp * t.sort.dir) || byName(a, b);
+  });
+}
+
+function _tableHeadHtml(id) {
+  const t = _tables[id];
+  return t.cols.map(c => {
+    const state = t.sort.key === c.key ? (t.sort.dir > 0 ? ' asc' : ' desc') : '';
+    return '<th class="sortable' + state + '" style="text-align:' + c.align + '"'
+         + ' data-table="' + id + '" data-col="' + c.key + '">' + c.label + '</th>';
+  }).join('');
+}
+
+function _tableBodyHtml(id) {
+  const t = _tables[id];
+  return _sortedRows(t).map(r => '<tr>' + t.cols.map(c =>
+    '<td style="text-align:' + c.align + '">' + c.cell(r) + '</td>').join('') + '</tr>').join('');
+}
+
+function sortableTableHtml(id, cols, rows, defaultKey) {
+  const prev = _tables[id];
+  _tables[id] = {cols, rows, sort: prev ? prev.sort : {key: defaultKey, dir: 1}};
+  return '<table><thead><tr id="' + id + '-head">' + _tableHeadHtml(id) + '</tr></thead>'
+       + '<tbody id="' + id + '-body">' + _tableBodyHtml(id) + '</tbody></table>';
+}
+
+function sortTable(id, key) {
+  const t = _tables[id];
+  const col = t.cols.find(c => c.key === key);
+  if (t.sort.key === key) t.sort.dir = -t.sort.dir;
+  else t.sort = {key, dir: col.numeric ? -1 : 1};  // numbers: largest first
+  document.getElementById(id + '-head').innerHTML = _tableHeadHtml(id);
+  document.getElementById(id + '-body').innerHTML = _tableBodyHtml(id);
+}
+
+document.addEventListener('click', ev => {
+  const th = ev.target.closest('th[data-table]');
+  if (th && !ev.target.closest('a')) sortTable(th.dataset.table, th.dataset.col);
+});
+
+// ---- Statistics -----------------------------------------------------------
+function _accountCell(s) {
+  const editable = typeof SERVER_MODE !== 'undefined';
+  return '<input type="checkbox"' + (isMyLib(s.id) ? ' checked' : '')
+       + (editable ? ' onchange="toggleAccount(' + s.id + ',this.checked)"'
+                   : ' disabled title="Start serve to enable editing"') + '>';
+}
+
+// Overview: account, library, one column per media type, then the library stats.
+function _overviewHtml(data) {
+  const typeCols = data.type_rows.map((row, t) => ({
+    key: 'type:' + row.mt, label: '<span class="badge">' + e(row.mt) + '</span>',
+    align: 'right', numeric: true, value: s => s.types[t], cell: s => fmt(s.types[t]),
+  }));
+  const cols = [
+    {key: 'account', label: 'My account',   align: 'center', numeric: true,  value: s => isMyLib(s.id) ? 1 : 0, cell: _accountCell},
+    {key: 'name',    label: 'Library',      align: 'left',   numeric: false, value: s => s.name,                cell: _libLink},
+    ...typeCols,
+    {key: 'n',       label: 'Titles',       align: 'right',  numeric: true,  value: s => s.n,                   cell: s => fmt(s.n)},
+    {key: 'unique',  label: 'Exclusive',    align: 'right',  numeric: true,  value: s => s.unique,              cell: s => fmt(s.unique)},
+    {key: 'shared',  label: 'Shared',       align: 'right',  numeric: true,  value: s => s.shared,              cell: s => fmt(s.shared)},
+    {key: 'pct',     label: 'Share',        align: 'right',  numeric: true,  value: s => parseFloat(s.pct) || 0, cell: s => s.pct + ' %'},
+    {key: 'crawled', label: 'Last crawled', align: 'left',   numeric: false, value: s => s.crawled || '',
+     cell: s => s.crawled ? s.crawled.slice(0, 10) : '–'},
+  ];
+  const rows = data.libs.map((s, i) => ({...s, types: data.type_rows.map(r => r.counts[i])}));
+  return '<div class="stat-section"><div class="stat-scroll">'
+       + sortableTableHtml('overview', cols, rows, 'name') + '</div></div>';
+}
+
 function _renderStats(data) {
   const pane = document.getElementById('pane-stats');
   let h = '<p class="summary">' + fmt(data.total) + ' entries across ' + data.libs.length + ' libraries</p>';
-  const editable = typeof SERVER_MODE !== 'undefined';
-  h += '<div class="stat-section"><table>'
-     + '<thead><tr><th>Library</th><th style="text-align:right">Titles</th>'
-     + '<th style="text-align:right">Exclusive</th><th style="text-align:right">Shared</th>'
-     + '<th style="text-align:right">Share</th><th>Last crawled</th>'
-     + '<th style="text-align:center">My account</th></tr></thead><tbody>';
-  data.libs.forEach(s => {
-    const crawled = s.crawled ? s.crawled.slice(0, 10) : '–';
-    h += '<tr><td>' + _libLink(s) + '</td><td style="text-align:right">' + fmt(s.n)
-       + '</td><td style="text-align:right">' + fmt(s.unique)
-       + '</td><td style="text-align:right">' + fmt(s.shared)
-       + '</td><td style="text-align:right">' + s.pct + ' %'
-       + '</td><td>' + crawled
-       + '</td><td style="text-align:center"><input type="checkbox"' + (isMyLib(s.id) ? ' checked' : '')
-       + (editable ? ' onchange="toggleAccount(' + s.id + ',this.checked)"'
-                   : ' disabled title="Start serve to enable editing"')
-       + '></td></tr>';
-  });
-  h += '</tbody></table></div>';
-  if (data.type_rows.length) {
-    h += '<div class="stat-section"><h2>Media types</h2><table><thead><tr><th>Type</th>';
-    data.libs.forEach(l => { h += '<th style="text-align:right">' + _libLink(l) + '</th>'; });
-    h += '</tr></thead><tbody>';
-    data.type_rows.forEach(row => {
-      h += '<tr><td><span class="badge">' + e(row.mt) + '</span></td>';
-      row.counts.forEach(c => { h += '<td style="text-align:right">' + fmt(c) + '</td>'; });
-      h += '</tr>';
-    });
-    h += '</tbody></table></div>';
-  }
+  h += _overviewHtml(data);
   if (data.libs.length >= 2) {
     const flatVals = data.overlap.flat().filter(v => v !== null && v > 0);
     const maxOv = flatVals.length ? Math.max(...flatVals) : 1;
@@ -1336,7 +1397,7 @@ function _renderStats(data) {
       const fg = t > 0.55 ? '#fff' : '#000';
       return `text-align:right;background:rgb(${r},${g},${b});color:${fg}`;
     };
-    h += '<div class="stat-section"><h2>Overlap</h2><table><thead><tr><th></th>';
+    h += '<div class="stat-section"><h2>Overlap</h2><div class="stat-scroll"><table><thead><tr><th></th>';
     data.libs.slice(0, -1).forEach(l => { h += '<th style="text-align:right">' + _libLink(l) + '</th>'; });
     h += '</tr></thead><tbody>';
     data.libs.forEach((lib, i) => {
@@ -1348,7 +1409,7 @@ function _renderStats(data) {
       }
       h += '</tr>';
     });
-    h += '</tbody></table></div>';
+    h += '</tbody></table></div></div>';
   }
   pane.innerHTML = h;
 }
