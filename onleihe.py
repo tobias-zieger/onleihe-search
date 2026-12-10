@@ -803,24 +803,48 @@ def serve(host: str, port: int):
             except (BrokenPipeError, ConnectionResetError):
                 pass  # client cancelled the request (AbortController)
 
+        def _route(self, path: str) -> str:
+            # Routes are matched by their path suffix, so the app also works
+            # behind a reverse proxy that serves it under a sub-path
+            # (e.g. /onleihe/) without stripping that prefix.
+            if path.endswith("/") or path.endswith("/index.html"):
+                return "index"
+            for name in ("search", "statistics", "libraries", "account"):
+                if path.endswith("/api/" + name):
+                    return name
+            return ""
+
         def do_GET(self):
             from urllib.parse import urlparse, parse_qs
             parsed = urlparse(self.path)
             qs = parse_qs(parsed.query)
-            if parsed.path in ("/", "/index.html"):
+            route = self._route(parsed.path)
+            if route == "index":
                 self._send(200, "text/html; charset=utf-8", make_html().encode())
-            elif parsed.path == "/api/search":
+            elif route == "search":
                 self._send(200, "application/json; charset=utf-8", _api_search(qs))
-            elif parsed.path == "/api/statistics":
+            elif route == "statistics":
                 self._send(200, "application/json; charset=utf-8", _api_statistics())
-            elif parsed.path == "/api/libraries":
+            elif route == "libraries":
                 body = _json.dumps(_libraries_with_counts(), ensure_ascii=False).encode()
                 self._send(200, "application/json; charset=utf-8", body)
+            elif not route and "." not in parsed.path.rsplit("/", 1)[-1]:
+                # Sub-path without trailing slash (e.g. /onleihe): redirect, so
+                # the page's relative API URLs resolve below that sub-path.
+                location = parsed.path + "/" + ("?" + parsed.query if parsed.query else "")
+                try:
+                    self.send_response(301)
+                    self.send_header("Location", location)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
             else:
                 self._send(404, "text/plain", b"Not found")
 
         def do_POST(self):
-            if self.path == "/api/account":
+            from urllib.parse import urlparse
+            if self._route(urlparse(self.path).path) == "account":
                 length = int(self.headers.get("Content-Length", 0))
                 data = _json.loads(self.rfile.read(length))
                 inst_id = int(data["id"])
@@ -1111,7 +1135,7 @@ document.getElementById('mine-only').checked = true;
 
 if (typeof SERVER_MODE !== 'undefined') {
   document.getElementById('tab-stats').classList.add('loading');
-  _statsPromise = fetch('/api/statistics').then(r => r.json()).catch(() => null)
+  _statsPromise = fetch('api/statistics').then(r => r.json()).catch(() => null)
     .finally(() => document.getElementById('tab-stats').classList.remove('loading'));
 }
 
@@ -1122,7 +1146,7 @@ function toggleAccount(id, val) {
   if (typeof SERVER_MODE === 'undefined') return;
   const lib = LIBRARIES.find(l => l.id === id);
   if (lib) lib.has_account = val;
-  fetch('/api/account', {
+  fetch('api/account', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({id, has_account: val}),
@@ -1169,7 +1193,7 @@ async function search() {
     document.getElementById('tab-search').classList.add('loading');
     try {
       const params = new URLSearchParams({q, type: mt, mine: mineOnly ? '1' : '0', limit: MAX, offset: 0});
-      const data = await fetch('/api/search?' + params, {signal: _searchCtrl.signal}).then(r => r.json());
+      const data = await fetch('api/search?' + params, {signal: _searchCtrl.signal}).then(r => r.json());
       _searchState.total = data.total;
       _searchState.offset = data.results.length;
       _renderResults(data.results, data.total, false);
@@ -1201,7 +1225,7 @@ async function loadMore() {
       const {q, mt, mineOnly, offset} = _searchState;
       const ctrl = new AbortController();
       const params = new URLSearchParams({q, type: mt, mine: mineOnly ? '1' : '0', limit: MAX, offset});
-      const data = await fetch('/api/search?' + params, {signal: ctrl.signal}).then(r => r.json());
+      const data = await fetch('api/search?' + params, {signal: ctrl.signal}).then(r => r.json());
       _searchState.offset += data.results.length;
       _renderResults(data.results, _searchState.total, true);
     } catch (err) { /* ignore */ } finally {
@@ -1267,7 +1291,7 @@ async function buildStats() {
   if (typeof SERVER_MODE !== 'undefined') {
     pane.innerHTML = '<p class="info">Loading…</p>';
     document.getElementById('tab-stats').classList.add('loading');
-    data = await (_statsPromise || fetch('/api/statistics').then(r => r.json()));
+    data = await (_statsPromise || fetch('api/statistics').then(r => r.json()));
     document.getElementById('tab-stats').classList.remove('loading');
   } else {
     const total = MEDIA.length;
