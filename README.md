@@ -91,9 +91,22 @@ Re-run `export` after each crawl. The `<script>` tag includes a timestamp query 
 
 The included `docker-compose.yml` runs a `crawler` service and a `serve` service on port 8080. Both share a data volume containing the SQLite database.
 
-### 1. Configure libraries
+### 1. Get the files
 
-There are two optional config files, one URL per line, `#` for comments:
+Create a directory for the deployment and put `docker-compose.yml`, `libraries-all.txt` and `libraries.txt` next to each other in it. The compose file mounts both lists from its own directory (`./libraries-all.txt`, `./libraries.txt`).
+
+```bash
+mkdir onleihe-search && cd onleihe-search
+curl -fLO https://raw.githubusercontent.com/tobias-zieger/onleihe-search/master/docker-compose.yml
+curl -fLO https://raw.githubusercontent.com/tobias-zieger/onleihe-search/master/libraries-all.txt
+curl -fLO https://raw.githubusercontent.com/tobias-zieger/onleihe-search/master/libraries.txt
+```
+
+Both list files must exist before the first `docker compose up`, even if you do not need one of them. Otherwise Docker creates an empty *directory* in its place and the libraries from that list are not registered. An empty file is fine (`touch libraries.txt`).
+
+### 2. Configure libraries
+
+The two files contain one URL per line, `#` for comments:
 
 **`libraries-all.txt`** — all installations to crawl (no account flag):
 ```
@@ -109,7 +122,7 @@ https://berlin.onleihe.de
 
 Both files are read on every crawl run, so adding a URL takes effect within the hour.
 
-### 2. Start
+### 3. Start
 
 ```bash
 docker compose up -d
